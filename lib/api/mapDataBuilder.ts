@@ -121,8 +121,8 @@ export async function buildMapDataBase64(mapId: number): Promise<string | null> 
         }
 
         if (readableFiles.length === 0) {
-            console.warn(`[mapDataBuilder] No files could be read for map_id=${mapId}`);
-            return null;
+            console.warn(`[mapDataBuilder] No local files for map_id=${mapId}, trying tifa-be ZIP`);
+            return await fetchMapZipFromBe(mapId);
         }
 
         // 4. Create ZIP archive as base64
@@ -132,6 +132,34 @@ export async function buildMapDataBase64(mapId: number): Promise<string | null> 
 
     } catch (err) {
         console.error(`[mapDataBuilder] Error building MAP_DATA for map_id=${mapId}:`, err);
+        return null;
+    }
+}
+
+/**
+ * Fallback: download the map ZIP from tifa-be (GET /api/maps/{id}/download/zip).
+ * Used when this web instance cannot read the map files from disk (e.g. local dev).
+ * tifa-be stores uploads as map.pgm / map.yaml, which is what the robot expects.
+ */
+async function fetchMapZipFromBe(mapId: number): Promise<string | null> {
+    const beUrl = process.env.TIFA_BE_URL || 'http://localhost:8080';
+    try {
+        const { getBeJwtToken } = await import('@/lib/wsClient');
+        const token = await getBeJwtToken();
+        const res = await fetch(`${beUrl}/api/maps/${mapId}/download/zip`, {
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+            signal: AbortSignal.timeout(15000),
+        });
+        if (!res.ok) {
+            console.warn(`[mapDataBuilder] tifa-be ZIP for map_id=${mapId} returned ${res.status}`);
+            return null;
+        }
+        const buffer = Buffer.from(await res.arrayBuffer());
+        if (buffer.length === 0) return null;
+        console.log(`[mapDataBuilder] ✅ ZIP from tifa-be for map_id=${mapId} (${buffer.length} bytes)`);
+        return buffer.toString('base64');
+    } catch (err) {
+        console.warn(`[mapDataBuilder] tifa-be ZIP fetch failed for map_id=${mapId}:`, (err as Error).message);
         return null;
     }
 }

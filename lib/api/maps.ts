@@ -235,23 +235,27 @@ export async function getMapFileBuffer(mapId: number, fileType: string): Promise
             path.join(process.cwd(), 'docs', 'sample', `map1_save.${file.file_type}`),
         ];
 
+        const mimeMap: Record<string, string> = {
+            pgm: 'image/x-portable-graymap',
+            yaml: 'text/yaml',
+            yml: 'text/yaml',
+            png: 'image/png',
+            jpg: 'image/jpeg',
+            jpeg: 'image/jpeg',
+        };
+        const mimeType = mimeMap[file.file_type] || 'application/octet-stream';
+
         for (const candidate of candidates) {
             if (fs.existsSync(candidate)) {
-                const buffer = fs.readFileSync(candidate);
-                const mimeMap: Record<string, string> = {
-                    pgm: 'image/x-portable-graymap',
-                    yaml: 'text/yaml',
-                    yml: 'text/yaml',
-                    png: 'image/png',
-                    jpg: 'image/jpeg',
-                    jpeg: 'image/jpeg',
-                };
-                return {
-                    buffer,
-                    fileName: file.file_name,
-                    mimeType: mimeMap[file.file_type] || 'application/octet-stream',
-                };
+                return { buffer: fs.readFileSync(candidate), fileName: file.file_name, mimeType };
             }
+        }
+
+        // File tidak ada di disk instance ini (mis. web dev lokal) → ambil dari ZIP tifa-be
+        const { getMapFileFromBe } = await import('@/lib/api/beMapFiles');
+        const fromBe = await getMapFileFromBe(mapId, file.file_type);
+        if (fromBe) {
+            return { buffer: fromBe.buffer, fileName: file.file_name, mimeType };
         }
 
         return null;

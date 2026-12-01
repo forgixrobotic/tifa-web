@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSettings, saveSettings } from '@/lib/settings';
-import { manualConnectWs, disconnectWs } from '@/lib/wsClient';
+import { manualConnectWs, disconnectWs, isWsConnected } from '@/lib/wsClient';
 import { getCurrentUser, getSession } from '@/lib/api/auth';
 
 async function resolveUserAndToken(request: Request): Promise<{ id: string; email: string; role: string; jwtToken?: string } | null> {
@@ -76,7 +76,9 @@ export async function GET() {
         return NextResponse.json({
             success: true,
             isWsTurnedOn: settings.isWsTurnedOn || false,
-            activeUserEmail: settings.activeUserEmail || null
+            activeUserEmail: settings.activeUserEmail || null,
+            // false = lock masih tercatat tapi socket tidak tersambung → boleh diambil alih
+            connected: isWsConnected(),
         });
     } catch (error: any) {
         return NextResponse.json({ success: false, error: error.message }, { status: 500 });
@@ -99,8 +101,15 @@ export async function POST(request: Request) {
 
         const settings = getSettings();
 
+        // Lock milik user lain hanya berlaku selama socket-nya benar-benar tersambung.
+        // Lock basi (WS gagal connect / server dev restart) boleh diambil alih.
+        const lockedByOther = Boolean(
+            settings.isWsTurnedOn && settings.activeUserEmail &&
+            settings.activeUserEmail !== user.email && isWsConnected()
+        );
+
         if (action === 'turn-on') {
-            if (settings.isWsTurnedOn && settings.activeUserEmail && settings.activeUserEmail !== user.email) {
+            if (lockedByOther) {
                 return NextResponse.json({ success: false, error: `WebSocket is already in use by ${settings.activeUserEmail}` }, { status: 403 });
             }
 
@@ -114,7 +123,7 @@ export async function POST(request: Request) {
         }
 
         if (action === 'turn-off') {
-            if (settings.isWsTurnedOn && settings.activeUserEmail && settings.activeUserEmail !== user.email) {
+            if (lockedByOther) {
                 // Determine if we allow an override. For now, strict lock.
                 return NextResponse.json({ success: false, error: `Cannot turn off. Session is owned by ${settings.activeUserEmail}` }, { status: 403 });
             }

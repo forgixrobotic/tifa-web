@@ -9,6 +9,9 @@ export interface CommunicationSettings {
     activeUserEmail?: string | null;
     isWsTurnedOn?: boolean;
     jwtToken?: string;
+    /** Id unik per instalasi web, dikirim di SI sebagai instance_id. WS gateway mengganti
+     *  sesi lama dengan instance_id yang sama (reconnect/restart) alih-alih DUPLICATE_UI_ID. */
+    wsInstanceId?: string;
 }
 
 const SETTINGS_FILE_PATH = path.join(process.cwd(), 'data', 'settings.json');

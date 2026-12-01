@@ -1,6 +1,10 @@
 import { NextResponse } from 'next/server';
 import { getTableGoals, getAllGoalsForMap, sendRobotToTable, sendRobotToMove, getActiveRobotTasks, getTaskHistory, logTeleopToCommandLog, logTeleopDoneToCommandLog, markTaskAsDone, setActiveMap, isRobotOnline } from '@/lib/api/robotControl';
-import { decodePayload, sendTeleopCommand, sendTeleopDoneCommand, getWsUiId, getMappingSaveAck, type TeleopCommandPayload, type TeleopDoneCommandPayload, type MappingCommandPayload, type MapSelectedCommandPayload, type TalkCommandPayload } from '@/lib/wsClient';
+import { activateMapOnRobot, checkActiveMap, getLatestMappingSaveAckFromDb } from '@/lib/api/mapActivation';
+import { checkLocalized, getHomePoseForDevice } from '@/lib/api/localization';
+import { decodePayload, sendTeleopCommand, sendTeleopDoneCommand, getWsUiId, getMappingSaveAck, getLatestScan, sendScanStream, getLocalization, requestLocalizationStatus, sendRobotMessage, type TeleopCommandPayload, type TeleopDoneCommandPayload, type MappingCommandPayload, type MapSelectedCommandPayload, type TalkCommandPayload } from '@/lib/wsClient';
+
+const ROBOT_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
 
 export async function GET(request: Request) {
     const { searchParams } = new URL(request.url);
@@ -41,7 +45,33 @@ export async function GET(request: Request) {
 
     // Get last MAPPING_SAVE ACK from robot (frontend waits on this before MAPPING_STOP)
     if (action === 'save-ack') {
-        return NextResponse.json({ ack: getMappingSaveAck() });
+        // ACK bisa datang lewat socket web ATAU hanya tercatat di h_ws_traffic (ACK robot
+        // dialamatkan ke tablet). Kembalikan yang terbaru; frontend membandingkan `at`.
+        const fromWs = getMappingSaveAck();
+        const fromDb = await getLatestMappingSaveAckFromDb().catch(() => null);
+        const ack = !fromDb ? fromWs : !fromWs ? fromDb : (fromDb.at > fromWs.at ? fromDb : fromWs);
+        return NextResponse.json({ ack });
+    }
+
+    // SCAN terakhir (titik laser + skor lokalisasi) untuk overlay peta
+    if (action === 'scan') {
+        const robotId = searchParams.get('robotId');
+        if (!robotId || !ROBOT_ID_RE.test(robotId)) {
+            return NextResponse.json({ error: 'robotId tidak valid' }, { status: 400 });
+        }
+        return NextResponse.json({ scan: getLatestScan(robotId) });
+    }
+
+    // Status lokalisasi + riwayat langkah proses kalibrasi (refresh=1 → tanya robot dulu)
+    if (action === 'localization') {
+        const robotId = searchParams.get('robotId');
+        if (!robotId || !ROBOT_ID_RE.test(robotId)) {
+            return NextResponse.json({ error: 'robotId tidak valid' }, { status: 400 });
+        }
+        const entry = searchParams.get('refresh') === '1'
+            ? (await requestLocalizationStatus(robotId)) ?? getLocalization(robotId)
+            : getLocalization(robotId);
+        return NextResponse.json({ localization: entry });
     }
 
     return NextResponse.json({ error: 'Invalid action or missing parameters' }, { status: 400 });
@@ -50,6 +80,56 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
     const { searchParams } = new URL(request.url);
     const action = searchParams.get('action');
+
+    // === EMERGENCY STOP / RESET — langsung ke robot, tanpa pengecekan lain ===
+    if (action === 'estop' || action === 'estop-reset') {
+        const body = await request.json().catch(() => ({}));
+        const { robotId } = body as { robotId?: string };
+        if (!robotId || !ROBOT_ID_RE.test(robotId)) {
+            return NextResponse.json({ sent: false, error: 'robotId tidak valid' }, { status: 400 });
+        }
+        const result = action === 'estop'
+            ? await sendRobotMessage('EMERGENCY_STOP', { robot_id: robotId, reason: 'WEB' })
+            : await sendRobotMessage('ESTOP_RESET', { robot_id: robotId });
+        console.warn(`[robot-control] ${action.toUpperCase()} → ${robotId}: ${result.sent ? 'terkirim' : result.error}`);
+        return NextResponse.json(result, { status: result.sent ? 200 : 503 });
+    }
+
+    // === Lokalisasi: auto (cari posisi + ke HOME), set-pose (robot di HOME), cancel ===
+    if (action === 'localize') {
+        const body = await request.json().catch(() => ({}));
+        const { robotId, deviceId, mode, goHome = true } = body as {
+            robotId?: string; deviceId?: number; mode?: 'auto' | 'set-pose' | 'cancel'; goHome?: boolean;
+        };
+        if (!robotId || !ROBOT_ID_RE.test(robotId)) {
+            return NextResponse.json({ sent: false, error: 'robotId tidak valid' }, { status: 400 });
+        }
+        if (mode === 'cancel') {
+            const result = await sendRobotMessage('LOCALIZE_CANCEL', { robot_id: robotId });
+            return NextResponse.json(result, { status: result.sent ? 200 : 503 });
+        }
+        if (mode !== 'auto' && mode !== 'set-pose') {
+            return NextResponse.json({ sent: false, error: 'mode tidak valid' }, { status: 400 });
+        }
+        const home = deviceId ? await getHomePoseForDevice(Number(deviceId)) : { x: 0, y: 0, yaw: 0, found: false };
+        const pose = { x: home.x, y: home.y, yaw: home.yaw };
+        const result = mode === 'auto'
+            ? await sendRobotMessage('AUTO_LOCALIZE', { robot_id: robotId, home: pose, go_home: Boolean(goHome) })
+            : await sendRobotMessage('SET_POSE', { robot_id: robotId, ...pose });
+        return NextResponse.json({ ...result, home }, { status: result.sent ? 200 : 503 });
+    }
+
+    // === Mulai/perpanjang/hentikan stream SCAN dari robot (lease) ===
+    if (action === 'scan-stream') {
+        const body = await request.json().catch(() => ({}));
+        const { robotId, enable = true, seconds = 30 } = body as { robotId?: string; enable?: boolean; seconds?: number };
+        if (!robotId || !ROBOT_ID_RE.test(robotId)) {
+            return NextResponse.json({ sent: false, error: 'robotId tidak valid' }, { status: 400 });
+        }
+        const secs = Math.min(120, Math.max(5, Number(seconds) || 30));
+        const result = await sendScanStream(robotId, Boolean(enable), secs);
+        return NextResponse.json(result, { status: result.sent ? 200 : 503 });
+    }
 
     // === MARK TASK AS DONE manually ===
     if (action === 'mark-done') {
@@ -63,11 +143,17 @@ export async function POST(request: Request) {
     }
 
     // === SET ACTIVE MAP for a device ===
+    // With robotId: push map to robot, wait for its ACK, then persist (see lib/api/mapActivation.ts).
+    // Without robotId: legacy DB-only update.
     if (action === 'set-active-map') {
         const body = await request.json();
-        const { deviceId, mapId } = body;
+        const { deviceId, mapId, robotId } = body;
         if (!deviceId || !mapId) {
             return NextResponse.json({ data: null, error: 'deviceId and mapId are required' }, { status: 400 });
+        }
+        if (robotId) {
+            const result = await activateMapOnRobot(Number(deviceId), Number(mapId), String(robotId));
+            return NextResponse.json(result);
         }
         const result = await setActiveMap(deviceId, mapId);
         return NextResponse.json(result);
@@ -406,6 +492,15 @@ export async function POST(request: Request) {
                 );
             }
 
+            const moveMapError = await checkActiveMap(device_id, robot_id, map_id);
+            if (moveMapError) {
+                return NextResponse.json({ data: null, error: moveMapError }, { status: 409 });
+            }
+            const moveLocError = await checkLocalized(robot_id);
+            if (moveLocError) {
+                return NextResponse.json({ data: null, error: moveLocError }, { status: 409 });
+            }
+
             // Check robot online status (warn-but-send: command proceeds regardless)
             const moveRobotStatus = await isRobotOnline(robot_id);
             const moveRobotMayBeOffline = !moveRobotStatus.online;
@@ -454,6 +549,15 @@ export async function POST(request: Request) {
                 { data: null, error: 'Missing required fields: device_id, tasks, map_id, robot_id, origin_id' },
                 { status: 400 }
             );
+        }
+
+        const navMapError = await checkActiveMap(device_id, robot_id, map_id);
+        if (navMapError) {
+            return NextResponse.json({ data: null, error: navMapError }, { status: 409 });
+        }
+        const navLocError = await checkLocalized(robot_id);
+        if (navLocError) {
+            return NextResponse.json({ data: null, error: navLocError }, { status: 409 });
         }
 
         // Check robot online status (warn-but-send: command proceeds regardless)

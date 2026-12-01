@@ -6,6 +6,8 @@ import { useLanguage } from "@/components/LanguageProvider";
 import { getAllMaps, uploadMapFull, deleteMap, getDraftGoals, getGoalsByMap, createDestination as apiCreateGoal, updateDestination as apiUpdateGoal, deleteDestination as apiDeleteGoal, getMapFiles, getMapImageUrl, getMapYamlUrl, getCurrentUser, type Map, type Goal } from "@/lib/api";
 import MapCanvasEditor from "@/components/maps/MapCanvasEditor";
 import Map3DViewer from "@/components/maps/Map3DViewer";
+import LiveLaserControl from "@/components/maps/LiveLaserControl";
+import type { RobotScan } from "@/lib/wsClient";
 
 type Category = {
     category_id: number | null;
@@ -171,6 +173,8 @@ export default function ManageMapsPage() {
 
     // Map Viewer Modal State
     const [viewingMapId, setViewingMapId] = useState<number | null>(null);
+    // SCAN live robot (titik laser + pose) untuk overlay di Map Viewer 2D
+    const [liveScan, setLiveScan] = useState<RobotScan | null>(null);
     const [isMapViewerOpen, setIsMapViewerOpen] = useState(false);
     const [mapFiles, setMapFiles] = useState<any[]>([]);
     const [loadingMapImage, setLoadingMapImage] = useState(false);
@@ -676,7 +680,10 @@ export default function ManageMapsPage() {
                                     <p className="text-[11px] text-txt-sec">Map ID: {viewingMapId}</p>
                                 </div>
                             </div>
-                            <div className="flex items-center gap-3">
+                            <div className="flex items-center gap-3 flex-wrap justify-end">
+                                {mapViewMode === '2D' && (
+                                    <LiveLaserControl mapId={viewingMapId} onScan={setLiveScan} />
+                                )}
                                 <div className="flex items-center bg-[#0f172a] border border-border-base rounded-lg p-0.5 mr-2">
                                     <button
                                         onClick={() => setMapViewMode('2D')}
@@ -713,6 +720,14 @@ export default function ManageMapsPage() {
                                             imageUrl={getMapImageUrl(viewingMapId)} 
                                             yamlUrl={getMapYamlUrl(viewingMapId)}
                                             goals={mapDestinations[viewingMapId] || []}
+                                            scanPoints={liveScan?.pts ?? null}
+                                            robotPoses={liveScan ? [{
+                                                device_id: 0,
+                                                device_code: liveScan.robot_id,
+                                                x: liveScan.x,
+                                                y: liveScan.y,
+                                                yaw: liveScan.yaw,
+                                            }] : []}
                                             userRole={userRole}
                                             onGoalCreated={(newGoal) => {
                                                 setMapDestinations(prev => ({

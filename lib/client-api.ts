@@ -2,6 +2,7 @@
 // These functions call the Next.js API routes instead of accessing the database directly
 // Safe to use in client components ("use client")
 
+import type { RobotScan, RobotLocalizationEntry } from '@/lib/wsClient';
 import type {
     Robot,
     DeviceInfo,
@@ -578,6 +579,61 @@ export async function getMappingSaveAck(): Promise<{ ack: { status: 'SAVED' | 'U
 }
 
 /**
+ * SCAN terakhir robot (titik laser + skor lokalisasi), null bila belum ada / basi.
+ */
+export async function getRobotScan(robotId: string): Promise<{ scan: RobotScan | null }> {
+    const res = await fetch(`${BASE_URL}/robot-control?action=scan&robotId=${encodeURIComponent(robotId)}`, { cache: 'no-store' });
+    return res.json();
+}
+
+/**
+ * Status lokalisasi robot + riwayat langkah kalibrasi. refresh=true → tanya robot dulu (±≤2,5 dtk).
+ */
+export async function getRobotLocalization(robotId: string, refresh = false): Promise<{ localization: RobotLocalizationEntry | null }> {
+    const res = await fetch(
+        `${BASE_URL}/robot-control?action=localization&robotId=${encodeURIComponent(robotId)}${refresh ? '&refresh=1' : ''}`,
+        { cache: 'no-store' }
+    );
+    return res.json();
+}
+
+/**
+ * Mulai Auto-Lokalisasi ('auto'), kalibrasi manual robot di HOME ('set-pose'), atau batalkan ('cancel').
+ */
+export async function localizeRobot(robotId: string, deviceId: number, mode: 'auto' | 'set-pose' | 'cancel', goHome = true): Promise<{ sent: boolean; error?: string }> {
+    const res = await fetch(`${BASE_URL}/robot-control?action=localize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ robotId, deviceId, mode, goHome }),
+    });
+    return res.json();
+}
+
+/**
+ * EMERGENCY STOP (reset=false) atau reset E-STOP (reset=true).
+ */
+export async function emergencyStop(robotId: string, reset = false): Promise<{ sent: boolean; error?: string }> {
+    const res = await fetch(`${BASE_URL}/robot-control?action=${reset ? 'estop-reset' : 'estop'}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ robotId }),
+    });
+    return res.json();
+}
+
+/**
+ * Minta robot mulai/perpanjang (enable=true) atau hentikan stream SCAN.
+ */
+export async function setRobotScanStream(robotId: string, enable: boolean, seconds = 30): Promise<{ sent: boolean; error?: string }> {
+    const res = await fetch(`${BASE_URL}/robot-control?action=scan-stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ robotId, enable, seconds }),
+    });
+    return res.json();
+}
+
+/**
  * Save draft goal during Live Mapping
  */
 export async function saveDraftGoal(data: { sessionToken: string, goalName: string, goalCode?: string, goalType?: string, x: number, y: number, yaw: number, z?: number, deviceId: number }): Promise<ApiResult<Goal>> {
@@ -664,13 +720,15 @@ export async function markTaskAsDone(goalQueueId: number): Promise<ApiResult<boo
 }
 
 /**
- * Set the active map for a device (persists to database)
+ * Set the active map for a device.
+ * With robotId the server pushes the map to the robot and only persists it after the robot ACKs
+ * (can take up to ~20s). Without robotId it is a DB-only update.
  */
-export async function setActiveMapForDevice(deviceId: number, mapId: number): Promise<ApiResult<boolean>> {
+export async function setActiveMapForDevice(deviceId: number, mapId: number, robotId?: string): Promise<ApiResult<{ status: string } | boolean>> {
     const res = await fetch(`${BASE_URL}/robot-control?action=set-active-map`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ deviceId, mapId }),
+        body: JSON.stringify({ deviceId, mapId, robotId }),
     });
     return res.json();
 }

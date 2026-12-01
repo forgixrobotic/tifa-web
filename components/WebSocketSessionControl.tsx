@@ -7,6 +7,7 @@ import { getSessionJwtToken } from "@/lib/sessionId";
 type SessionStatus = {
     isWsTurnedOn: boolean;
     activeUserEmail: string | null;
+    connected?: boolean;
 };
 
 export default function WebSocketSessionControl({ currentUserEmail }: { currentUserEmail: string }) {
@@ -23,7 +24,8 @@ export default function WebSocketSessionControl({ currentUserEmail }: { currentU
             if (data.success) {
                 setStatus({
                     isWsTurnedOn: data.isWsTurnedOn,
-                    activeUserEmail: data.activeUserEmail
+                    activeUserEmail: data.activeUserEmail,
+                    connected: data.connected,
                 });
             }
         } catch (err) {
@@ -69,6 +71,8 @@ export default function WebSocketSessionControl({ currentUserEmail }: { currentU
     const isAvailable = !status.isWsTurnedOn;
     const isMine = status.isWsTurnedOn && status.activeUserEmail === currentUserEmail;
     const isOthers = status.isWsTurnedOn && status.activeUserEmail !== currentUserEmail;
+    // Lock user lain tapi socket tidak tersambung (lock basi) → boleh diambil alih
+    const canTakeOver = isOthers && status.connected === false;
 
     if (loading) {
         return <div className="h-8 w-24  bg-sidebar rounded-lg"></div>;
@@ -125,7 +129,17 @@ export default function WebSocketSessionControl({ currentUserEmail }: { currentU
                     Turn Off
                 </button>
             )}
-            {isOthers && (
+            {canTakeOver && (
+                <button
+                    onClick={() => handleAction('turn-on')}
+                    disabled={actionLoading}
+                    title={`Sesi ${status.activeUserEmail} tidak tersambung — ambil alih`}
+                    className="px-2 py-1 bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 border border-amber-500/20 rounded-md transition-colors disabled:opacity-50"
+                >
+                    Take Over
+                </button>
+            )}
+            {isOthers && !canTakeOver && (
                 <button
                     disabled
                     className="px-2 py-1 bg-gray-500/10 text-gray-500 border border-gray-500/20 rounded-md cursor-not-allowed opacity-70 flex items-center gap-1"

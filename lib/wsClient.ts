@@ -158,6 +158,7 @@ export type TalkCommandPayload = {
 };
 
 import type { WebSocket as WSClass } from 'ws';
+import { randomUUID } from 'crypto';
 import { query } from '@/lib/dbClient';
 import { getSettings, saveSettings } from '@/lib/settings';
 
@@ -167,23 +168,86 @@ import { getSettings, saveSettings } from '@/lib/settings';
 
 // Settings will be loaded dynamically inside connectWs/waitForConnection
 // Static fallback is only for type safety if needed, but getWsUiId now fetches real settings
-let wsInstance: WSClass | null = null;
-let isConnecting = false;
-let isSessionActive = false;  // tracks whether SI handshake completed
-let duplicateRetryCount = 0;  // tracks DUPLICATE_UI_ID retry attempts
-let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-let isListening = false;      // tracks robot voice listening state
 // Last MAPPING_SAVE ACK from robot, { status: 'SAVED' | 'UPLOAD_FAILED', at: <ms epoch> }.
 // Used by /api/robot-control?action=save-ack so the frontend can wait for robot ACK
 // before sending MAPPING_STOP (see TeleopDpad handleSaveMapping/handleDone).
-let mappingSaveAck: { status: 'SAVED' | 'UPLOAD_FAILED'; at: number } | null = null;
-let WebSocketClass: typeof WSClass | null = null;
-let wsModuleLoaded = false;
+
+// SCAN terakhir per robot (titik laser di frame map + skor kecocokan laser vs peta).
+// Robot hanya mengirim SCAN selama lease SCAN_STREAM aktif (lihat sendScanStream).
+export type RobotScan = {
+    robot_id: string;
+    x: number;
+    y: number;
+    yaw: number;
+    score: number | null;      // % titik laser yang menempel di dinding peta; null = titik valid terlalu sedikit
+    valid: number;
+    hits: number;
+    tolerance_m?: number;
+    pts: [number, number][];   // meter, frame map
+    cov?: [number, number, number]; // kovarians AMCL x, y, yaw
+    t: number;                 // waktu robot (ms epoch)
+    receivedAt: number;        // waktu diterima server web (ms epoch)
+};
 
 // Server-side JWT token storage (client sends it via Authorization header on turn-on)
 // wsClient.ts runs on the server (Node.js), not browser — sessionStorage is unavailable.
 // Also persisted to settings.json so it survives Next.js hot-reload.
-let serverJwtToken: string | null = null;
+
+// Semua state koneksi disimpan di SATU objek pada globalThis. `next dev` bisa memuat modul ini
+// lebih dari sekali (hot reload, bundle route terpisah); dengan `let` per salinan, tiap salinan
+// membuka socket sendiri dengan ui_id yang sama → WS gateway menolak DUPLICATE_UI_ID.
+type WsSharedState = {
+    wsInstance: WSClass | null;
+    isConnecting: boolean;
+    isSessionActive: boolean;          // SI handshake selesai
+    duplicateRetryCount: number;       // percobaan ulang DUPLICATE_UI_ID
+    reconnectTimer: ReturnType<typeof setTimeout> | null;
+    isListening: boolean;              // status voice listening robot
+    // MAPPING_SAVE ACK terakhir dari robot ({ status, at: ms epoch }); dipakai
+    // /api/robot-control?action=save-ack sebelum frontend mengirim MAPPING_STOP.
+    mappingSaveAck: { status: 'SAVED' | 'UPLOAD_FAILED'; at: number } | null;
+    latestScans: Map<string, RobotScan>;
+    WebSocketClass: typeof WSClass | null;
+    wsModuleLoaded: boolean;
+    serverJwtToken: string | null;
+    // Status lokalisasi per robot (+ riwayat langkah proses terakhir). Opsional: state lama
+    // di globalThis (sebelum field ini ada) tetap valid, diisi saat pertama dipakai.
+    localization?: Map<string, RobotLocalizationEntry>;
+};
+
+// Status lokalisasi dari robot (code LOCALIZATION, dikirim localization_monitor_node)
+export type RobotLocalization = {
+    robot_id: string;
+    state: 'BELUM_KALIBRASI' | 'KALIBRASI' | 'SIAP' | 'GAGAL' | string;
+    step?: number;
+    step_label?: string;
+    step_status?: 'running' | 'done' | 'skipped' | 'failed' | string;
+    attempt?: number;
+    score?: number | null;
+    message?: string;
+    estop?: boolean;
+    busy?: boolean;
+    run_id?: number;
+    kind?: string;          // AUTO | SET_POSE | BOOT
+    ready_score?: number;
+    t?: number;
+    receivedAt: number;
+};
+export type RobotLocalizationEntry = { status: RobotLocalization; events: RobotLocalization[] };
+const G = globalThis as unknown as { __tifaWsState?: WsSharedState };
+const S: WsSharedState = G.__tifaWsState ?? (G.__tifaWsState = {
+    wsInstance: null,
+    isConnecting: false,
+    isSessionActive: false,
+    duplicateRetryCount: 0,
+    reconnectTimer: null,
+    isListening: false,
+    mappingSaveAck: null,
+    latestScans: new Map<string, RobotScan>(),
+    WebSocketClass: null,
+    wsModuleLoaded: false,
+    serverJwtToken: null,
+});
 
 /**
  * Auto-fetch JWT token from tifa-be when not provided.
@@ -219,17 +283,25 @@ async function fetchJwtToken(): Promise<string | null> {
     }
 }
 
+/**
+ * JWT for server-side calls to tifa-be (e.g. map ZIP download).
+ * Reuses the WS session token when present, otherwise logs in with robot credentials.
+ */
+export async function getBeJwtToken(): Promise<string | null> {
+    return S.serverJwtToken ?? getSettings().jwtToken ?? await fetchJwtToken();
+}
+
 async function loadWebSocketModule() {
-    if (wsModuleLoaded) return WebSocketClass;
+    if (S.wsModuleLoaded) return S.WebSocketClass;
     try {
         const wsModule = await import('ws');
-        WebSocketClass = wsModule.default || wsModule;
-        wsModuleLoaded = true;
+        S.WebSocketClass = wsModule.default || wsModule;
+        S.wsModuleLoaded = true;
 
         console.log('[WS Robot] WebSocket module loaded successfully');
-        return WebSocketClass;
+        return S.WebSocketClass;
     } catch {
-        wsModuleLoaded = true; // prevent retry
+        S.wsModuleLoaded = true; // prevent retry
 
         console.warn('[WS Robot] ws package not installed. Run: npm install ws @types/ws');
 
@@ -243,12 +315,20 @@ async function loadWebSocketModule() {
  * Required by the robot WS server before any OP/TELEOP commands are accepted.
  */
 function sendSessionIdentify() {
-    if (!wsInstance || wsInstance.readyState !== 1) return;
+    if (!S.wsInstance || S.wsInstance.readyState !== 1) return;
 
     const settings = getSettings();
     const uiId = settings.uiId;
     // Try in-memory first, then settings.json (persists across hot-reload)
-    const token = serverJwtToken || settings.jwtToken;
+    const token = S.serverJwtToken || settings.jwtToken;
+
+    // instance_id stabil per instalasi: koneksi ulang dari web yang sama menggantikan sesi
+    // lamanya di gateway, bukan ditolak DUPLICATE_UI_ID. Web lain dengan ui_id sama tetap ditolak.
+    let instanceId = settings.wsInstanceId;
+    if (!instanceId) {
+        instanceId = randomUUID();
+        saveSettings({ wsInstanceId: instanceId });
+    }
 
     const siPayload = {
         code: 'SI',
@@ -256,11 +336,12 @@ function sendSessionIdentify() {
             type: 'UI',
             ui_id: uiId,
             token: token || undefined,
+            instance_id: instanceId,
         },
     };
 
     try {
-        wsInstance.send(JSON.stringify(siPayload));
+        S.wsInstance.send(JSON.stringify(siPayload));
 
         console.log(`[WS Robot] 📤 SI (Session Identify) sent: ui_id=${uiId}${token ? ' (with JWT Token)' : ''}`);
     } catch (err) {
@@ -274,27 +355,27 @@ function sendSessionIdentify() {
  * This prevents DUPLICATE_UI_ID errors on the server.
  */
 function cleanupOldConnection() {
-    if (wsInstance) {
+    if (S.wsInstance) {
         try {
-            wsInstance.removeAllListeners();
-            if (wsInstance.readyState === 0 || wsInstance.readyState === 1) {
-                wsInstance.close();
+            S.wsInstance.removeAllListeners();
+            if (S.wsInstance.readyState === 0 || S.wsInstance.readyState === 1) {
+                S.wsInstance.close();
             }
         } catch {
             // ignore close errors on old instance
         }
-        wsInstance = null;
+        S.wsInstance = null;
     }
-    isSessionActive = false;
+    S.isSessionActive = false;
 }
 
 async function connectWs() {
-    if (isConnecting) return;
-    isConnecting = true;
+    if (S.isConnecting) return;
+    S.isConnecting = true;
 
     const WS = await loadWebSocketModule();
     if (!WS) {
-        isConnecting = false;
+        S.isConnecting = false;
         return;
     }
 
@@ -304,71 +385,74 @@ async function connectWs() {
     cleanupOldConnection();
 
     try {
-        wsInstance = new WS(settings.wsUrl, {
+        S.wsInstance = new WS(settings.wsUrl, {
             rejectUnauthorized: false,
             family: 4,
             handshakeTimeout: 8000,
         });
 
-        wsInstance.on('open', () => {
-            isConnecting = false;
+        S.wsInstance.on('open', () => {
+            S.isConnecting = false;
 
             console.log(`[WS Robot] ✅ Connected to ${settings.wsUrl}`);
-            if (reconnectTimer) {
-                clearTimeout(reconnectTimer);
-                reconnectTimer = null;
+            if (S.reconnectTimer) {
+                clearTimeout(S.reconnectTimer);
+                S.reconnectTimer = null;
             }
 
             // Immediately send SI to establish session
-            isSessionActive = false;
+            S.isSessionActive = false;
             sendSessionIdentify();
         });
 
-        wsInstance.on('close', (code: number, reason: Buffer) => {
-            isConnecting = false;
-            isSessionActive = false;
+        S.wsInstance.on('close', (code: number, reason: Buffer) => {
+            S.isConnecting = false;
+            S.isSessionActive = false;
 
             console.log(`[WS Robot] Connection closed (code=${code}, reason=${reason?.toString() || 'none'}), scheduling reconnect...`);
             scheduleReconnect();
         });
 
-        wsInstance.on('error', (err: Error) => {
-            isConnecting = false;
+        S.wsInstance.on('error', (err: Error) => {
+            S.isConnecting = false;
 
             console.error('[WS Robot] Connection error:', err.message || err);
         });
 
-        wsInstance.on('message', async (data: Buffer) => {
+        S.wsInstance.on('message', async (data: Buffer) => {
             const msgStr = data.toString();
 
-            console.log('[WS Robot] Message received:', msgStr);
+            // SCAN datang ±1x/detik dengan ratusan titik — jangan banjiri log
+            if (!msgStr.startsWith('{"code":"SCAN"')) {
+                console.log('[WS Robot] Message received:', msgStr);
+            }
 
             try {
                 const msg = JSON.parse(msgStr);
 
                 // ACK_SOFT = SI was accepted, session established
                 if (msg.code === 'ACK_SOFT') {
-                    isSessionActive = true;
-                    duplicateRetryCount = 0; // reset on success
+                    S.isSessionActive = true;
+                    S.duplicateRetryCount = 0; // reset on success
 
                     console.log(`[WS Robot] ✅ Session established as ${settings.uiId}! (${msg.data?.message ?? 'OK'})`);
                 }
                 // DUPLICATE_UI_ID = old session still lingering on server after restart
                 // Use progressive delay: 3s → 5s → 10s to wait for old session to expire
                 else if (msg.code === 'ERROR' && msg.data?.error === 'DUPLICATE_UI_ID') {
-                    isSessionActive = false;
-                    duplicateRetryCount++;
+                    S.isSessionActive = false;
+                    S.duplicateRetryCount++;
                     const delays = [3000, 5000, 10000];
-                    const delay = delays[Math.min(duplicateRetryCount - 1, delays.length - 1)];
+                    const delay = delays[Math.min(S.duplicateRetryCount - 1, delays.length - 1)];
 
-                    console.log(`[WS Robot] ⚠️ Duplicate UI ID (${settings.uiId}), old session still active. Retry #${duplicateRetryCount} in ${delay / 1000}s...`);
+                    console.log(`[WS Robot] ⚠️ Duplicate UI ID (${settings.uiId}), old session still active. Retry #${S.duplicateRetryCount} in ${delay / 1000}s...`);
                     // Close current connection and retry after delay
                     cleanupOldConnection();
                     setTimeout(() => void connectWs(), delay);
                 }
                 // Session expired mid-use
                 else if (msg.code === 'ERROR' && msg.data?.message?.includes('Send SI first')) {
-                    isSessionActive = false;
+                    S.isSessionActive = false;
 
                     console.log('[WS Robot] ⚠️ Session expired, re-sending SI...');
                     sendSessionIdentify();
@@ -412,9 +496,9 @@ async function connectWs() {
                 // Handle Voice Control status update
                 else if (msg.type === 'status' && (msg.data?.apps_id === settings.uiId || msg.data?.ui_id === settings.uiId)) {
                     if (typeof msg.data.listening === 'boolean') {
-                        isListening = msg.data.listening;
+                        S.isListening = msg.data.listening;
 
-                        console.log(`[WS Robot] 🎙️ Voice Control Listening: ${isListening}`);
+                        console.log(`[WS Robot] 🎙️ Voice Control Listening: ${S.isListening}`);
                     }
                 }
                 // Handle Generic ERROR from Robot
@@ -477,6 +561,18 @@ async function connectWs() {
                             console.error('[WS Robot] Failed to save STATUS:', err);
                         }
                     }
+                }
+                // Handle SCAN dari Robot — titik laser + skor lokalisasi. Hanya disimpan di memori
+                // (yang terbaru per robot); browser mengambilnya lewat /api/robot-control?action=scan.
+                else if (msg.code === 'SCAN') {
+                    const robotId = msg.data?.robot_id;
+                    if (robotId && Array.isArray(msg.data?.pts)) {
+                        S.latestScans.set(robotId, { ...msg.data, receivedAt: Date.now() } as RobotScan);
+                    }
+                }
+                // Handle LOCALIZATION dari Robot — status & progres kalibrasi (disimpan di memori)
+                else if (msg.code === 'LOCALIZATION') {
+                    if (msg.data?.robot_id) recordLocalization(msg.data);
                 }
                 // Handle POSITION dari Robot
                 else if (msg.code === 'POSITION') {
@@ -552,7 +648,7 @@ async function connectWs() {
                 // Frontend menunggu ACK ini sebelum mengirim MAPPING_STOP.
                 else if (msg.code === 'ACK' && msg.data?.command_id === 'MAPPING_SAVE' &&
                          (msg.data?.status === 'SAVED' || msg.data?.status === 'UPLOAD_FAILED')) {
-                    mappingSaveAck = { status: msg.data.status as 'SAVED' | 'UPLOAD_FAILED', at: Date.now() };
+                    S.mappingSaveAck = { status: msg.data.status as 'SAVED' | 'UPLOAD_FAILED', at: Date.now() };
                     console.log(`[WS Robot] 🗺️ Mapping save ACK: ${msg.data.status}`);
                 }
                 // Handle ACK, INIT, and DISCONNECT dari Robot
@@ -587,7 +683,7 @@ async function connectWs() {
             }
         });
     } catch (err) {
-        isConnecting = false;
+        S.isConnecting = false;
 
         console.error('[WS Robot] Failed to create connection:', err);
         scheduleReconnect();
@@ -595,9 +691,9 @@ async function connectWs() {
 }
 
 function scheduleReconnect() {
-    if (reconnectTimer) return;
-    reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
+    if (S.reconnectTimer) return;
+    S.reconnectTimer = setTimeout(() => {
+        S.reconnectTimer = null;
         const settings = getSettings();
         if (settings.isWsTurnedOn) {
             void connectWs();
@@ -631,14 +727,14 @@ function waitForConnection(timeoutMs = 8000): Promise<WaitForConnectionResult> {
     }
 
     // Fast path: already connected and session active
-    if (wsInstance && wsInstance.readyState === 1 && isSessionActive) {
-        return Promise.resolve({ success: true, ws: wsInstance });
+    if (S.wsInstance && S.wsInstance.readyState === 1 && S.isSessionActive) {
+        return Promise.resolve({ success: true, ws: S.wsInstance });
     }
 
     // Ensure we're connecting
-    if (!isConnecting && (!wsInstance || wsInstance.readyState !== 1)) {
+    if (!S.isConnecting && (!S.wsInstance || S.wsInstance.readyState !== 1)) {
         void connectWs();
-    } else if (wsInstance && wsInstance.readyState === 1 && !isSessionActive) {
+    } else if (S.wsInstance && S.wsInstance.readyState === 1 && !S.isSessionActive) {
         sendSessionIdentify();
     }
 
@@ -648,16 +744,16 @@ function waitForConnection(timeoutMs = 8000): Promise<WaitForConnectionResult> {
         const start = Date.now();
         const interval = setInterval(() => {
             // Success: connected + session active
-            if (wsInstance && wsInstance.readyState === 1 && isSessionActive) {
+            if (S.wsInstance && S.wsInstance.readyState === 1 && S.isSessionActive) {
                 clearInterval(interval);
-                resolve({ success: true, ws: wsInstance });
+                resolve({ success: true, ws: S.wsInstance });
                 return;
             }
 
             // Timeout: determine reason
             if (Date.now() - start > timeoutMs) {
                 clearInterval(interval);
-                if (!wsInstance || wsInstance.readyState !== 1) {
+                if (!S.wsInstance || S.wsInstance.readyState !== 1) {
                     resolve({ success: false, reason: 'ws_connect_failed' });
                 } else {
                     resolve({ success: false, reason: 'si_timeout' });
@@ -666,7 +762,7 @@ function waitForConnection(timeoutMs = 8000): Promise<WaitForConnectionResult> {
             }
 
             // Retry SI if connected but session not active
-            if (wsInstance && wsInstance.readyState === 1 && !isSessionActive && siRetryCount < MAX_SI_RETRIES) {
+            if (S.wsInstance && S.wsInstance.readyState === 1 && !S.isSessionActive && siRetryCount < MAX_SI_RETRIES) {
                 const elapsed = Date.now() - start;
                 if (elapsed > 3000 && elapsed > siRetryCount * SI_RETRY_INTERVAL_MS) {
                     siRetryCount++;
@@ -774,8 +870,8 @@ export async function sendTalkCommand(cmd: TalkCommandPayload): Promise<{ sent: 
     if (!result.success) {
         // [MOCK LOCAL MODE] Allow UI testing even if the websocket broker is offline
         console.log('[WS Robot] ⚠️ WS Offline: Simulating Talk Command for local testing:', cmd.data.action);
-        if (cmd.data.action === 'TALK_ON') isListening = true;
-        if (cmd.data.action === 'TALK_OFF') isListening = false;
+        if (cmd.data.action === 'TALK_ON') S.isListening = true;
+        if (cmd.data.action === 'TALK_OFF') S.isListening = false;
         return { sent: true };
     }
 
@@ -784,8 +880,8 @@ export async function sendTalkCommand(cmd: TalkCommandPayload): Promise<{ sent: 
         result.ws.send(message);
 
         // Optimistically update backend state so frontend polling doesn't immediately overwrite UI to false
-        if (cmd.data.action === 'TALK_ON') isListening = true;
-        if (cmd.data.action === 'TALK_OFF') isListening = false;
+        if (cmd.data.action === 'TALK_ON') S.isListening = true;
+        if (cmd.data.action === 'TALK_OFF') S.isListening = false;
 
         console.log('[WS Robot] 🎙️ Talk Command sent:', cmd.data.action);
         return { sent: true };
@@ -799,7 +895,7 @@ export async function sendTalkCommand(cmd: TalkCommandPayload): Promise<{ sent: 
  * Check if the WebSocket is currently connected AND session is active
  */
 export function isWsConnected(): boolean {
-    return wsInstance !== null && wsInstance.readyState === 1 && isSessionActive;
+    return S.wsInstance !== null && S.wsInstance.readyState === 1 && S.isSessionActive;
 }
 
 /**
@@ -814,7 +910,7 @@ export function getWsUiId(): string {
  * Get the current listening status of the robot (Voice Control).
  */
 export function getListeningStatus(): boolean {
-    return isListening;
+    return S.isListening;
 }
 
 /**
@@ -822,7 +918,79 @@ export function getListeningStatus(): boolean {
  * Returns null if no ACK received yet.
  */
 export function getMappingSaveAck(): { status: 'SAVED' | 'UPLOAD_FAILED'; at: number } | null {
-    return mappingSaveAck;
+    return S.mappingSaveAck;
+}
+
+/**
+ * SCAN terakhir dari robot, atau null bila belum ada / sudah basi (> maxAgeMs).
+ */
+export function getLatestScan(robotId: string, maxAgeMs = 5000): RobotScan | null {
+    const scan = S.latestScans.get(robotId);
+    if (!scan || Date.now() - scan.receivedAt > maxAgeMs) return null;
+    return scan;
+}
+
+/**
+ * Minta robot mulai/berhenti stream SCAN ke UI ini. Robot memakai lease: stream berhenti
+ * sendiri setelah `seconds`, jadi pemanggil harus memperpanjang selama overlay dibuka.
+ * WS gateway menyisipkan ui_id kita, robot membalas SCAN hanya ke UI ini.
+ */
+export async function sendScanStream(robotId: string, enable: boolean, seconds = 30): Promise<{ sent: boolean; error?: string }> {
+    return sendRobotMessage('SCAN_STREAM', { robot_id: robotId, enable, seconds });
+}
+
+/**
+ * Kirim satu pesan {code, data} ke robot lewat WS (data wajib berisi robot_id).
+ * WS gateway menyisipkan ui_id kita sehingga robot bisa membalas ke UI ini.
+ */
+export async function sendRobotMessage(code: string, data: Record<string, unknown>): Promise<{ sent: boolean; error?: string }> {
+    const result = await waitForConnection(8000);
+    if (!result.success) {
+        return { sent: false, error: result.reason === 'turned_off' ? 'WebSocket is turned OFF — klik Turn On dulu' : 'WebSocket tidak tersambung' };
+    }
+    try {
+        result.ws.send(JSON.stringify({ code, data }));
+        return { sent: true };
+    } catch (err) {
+        return { sent: false, error: (err as Error).message };
+    }
+}
+
+function localizationMap(): Map<string, RobotLocalizationEntry> {
+    return S.localization ?? (S.localization = new Map());
+}
+
+function recordLocalization(data: Omit<RobotLocalization, 'receivedAt'>) {
+    const map = localizationMap();
+    const status: RobotLocalization = { ...data, receivedAt: Date.now() };
+    const prev = map.get(data.robot_id);
+    // Riwayat langkah hanya untuk proses yang sama (run_id); proses baru → riwayat baru
+    let events = prev && prev.status.run_id === status.run_id ? prev.events : [];
+    if (status.step_label) {
+        events = [...events, status].slice(-40);
+    }
+    map.set(data.robot_id, { status, events });
+}
+
+/** Status lokalisasi terakhir yang diketahui untuk robot (null bila belum pernah diterima). */
+export function getLocalization(robotId: string): RobotLocalizationEntry | null {
+    return localizationMap().get(robotId) ?? null;
+}
+
+/**
+ * Minta status lokalisasi terbaru ke robot dan tunggu balasannya (maks waitMs).
+ * Mengembalikan status yang diterima SETELAH permintaan dikirim, atau null bila robot tidak membalas.
+ */
+export async function requestLocalizationStatus(robotId: string, waitMs = 2500): Promise<RobotLocalizationEntry | null> {
+    const sentAt = Date.now();
+    const res = await sendRobotMessage('LOCALIZE_STATUS', { robot_id: robotId });
+    if (!res.sent) return null;
+    while (Date.now() - sentAt < waitMs) {
+        const entry = getLocalization(robotId);
+        if (entry && entry.status.receivedAt >= sentAt) return entry;
+        await new Promise((r) => setTimeout(r, 100));
+    }
+    return null;
 }
 
 /**
@@ -845,7 +1013,7 @@ export async function manualConnectWs(jwtToken?: string | null): Promise<void> {
     }
 
     if (token) {
-        serverJwtToken = token;
+        S.serverJwtToken = token;
         getSettings(); // ensure settings loaded
         saveSettings({ jwtToken: token }); // persist to file for hot-reload survival
         console.log('[WS Robot] 🔑 JWT token stored for WS authentication');
@@ -853,7 +1021,7 @@ export async function manualConnectWs(jwtToken?: string | null): Promise<void> {
         console.warn('[WS Robot] ⚠️ No JWT token available — SI will be sent without token (may fail)');
     }
 
-    if (wsInstance && wsInstance.readyState === 1) {
+    if (S.wsInstance && S.wsInstance.readyState === 1) {
         cleanupOldConnection();
     }
     await connectWs();
@@ -864,7 +1032,7 @@ export async function manualConnectWs(jwtToken?: string | null): Promise<void> {
  */
 export function disconnectWs(): void {
     console.log('[WS Robot] 🛑 WebSocket manually disconnected by user.');
-    serverJwtToken = null;
+    S.serverJwtToken = null;
     saveSettings({ jwtToken: undefined });
     cleanupOldConnection();
 }
