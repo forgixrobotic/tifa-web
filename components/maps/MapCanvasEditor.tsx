@@ -21,6 +21,8 @@ interface MapCanvasEditorProps {
     yamlUrl?: string;
     goals: Goal[];
     robotPoses?: RobotPose[];
+    /** Titik laser live robot (meter, frame map). Digambar di atas peta untuk cek lokalisasi. */
+    scanPoints?: [number, number][] | null;
     userRole?: string | null;
     onGoalCreated?: (newGoal: Goal) => void;
     onGoalSelected?: (goal: Goal) => void;
@@ -32,6 +34,7 @@ export default function MapCanvasEditor({
     yamlUrl,
     goals = [],
     robotPoses = [],
+    scanPoints = null,
     userRole = 'operator',
     onGoalCreated,
     onGoalSelected,
@@ -77,6 +80,12 @@ export default function MapCanvasEditor({
     const [isSaving, setIsSaving] = useState(false);
 
     const isAdmin = userRole === 'admin' || userRole === 'super_admin';
+
+    // Overlay laser hanya berguna kalau dinding peta terlihat: nyalakan background saat laser mulai tampil
+    const hasScan = Boolean(scanPoints && scanPoints.length);
+    useEffect(() => {
+        if (hasScan) setShowBackground(true);
+    }, [hasScan]);
 
     // -------------------------------------------------------------
     // 1. Fetch & Decode PGM Map to Offscreen Canvas
@@ -263,6 +272,15 @@ export default function MapCanvasEditor({
             ctx.fillText(label, px - textWidth / 2, py - 8);
         });
 
+        // 4b. Titik laser live (oranye). Posisi benar = titik menempel di garis dinding peta.
+        if (scanPoints && scanPoints.length) {
+            ctx.fillStyle = 'rgba(249, 115, 22, 0.95)';
+            for (const [wx, wy] of scanPoints) {
+                const { px, py } = worldToPixel(wx, wy, imgHeight, mapMeta.resolution, mapMeta.origin);
+                ctx.fillRect(px - 1, py - 1, 2, 2);
+            }
+        }
+
         // 5. Draw Real-Time Robot Poses
         robotPoses.forEach((robot) => {
             const { px, py } = worldToPixel(robot.x, robot.y, imgHeight, mapMeta.resolution, mapMeta.origin);
@@ -327,7 +345,7 @@ export default function MapCanvasEditor({
             ctx.lineWidth = 3;
             ctx.stroke();
         }
-    }, [imageLoaded, imgWidth, imgHeight, showGrid, showBackground, mapMeta, goals, robotPoses, selectedGoal, pendingGoalPos]);
+    }, [imageLoaded, imgWidth, imgHeight, showGrid, showBackground, mapMeta, goals, robotPoses, scanPoints, selectedGoal, pendingGoalPos]);
 
     useEffect(() => {
         drawCanvas();

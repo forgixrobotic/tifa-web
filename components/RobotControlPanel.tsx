@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import TeleopDpad from "@/components/TeleopDpad";
+import LocalizationPanel from "@/components/LocalizationPanel";
 import { getSessionUiId } from "@/lib/sessionId";
 import {
     sendRobotToTable,
@@ -12,7 +13,6 @@ import {
     getAllGoalsForMap,
     markTaskAsDone,
     setActiveMapForDevice,
-    sendMapSelectedCommand,
     type Goal,
     type GoalQueue,
     type Map,
@@ -64,6 +64,8 @@ export default function RobotControlPanel({ selectedGroup }: Props) {
     const [chargeGoals, setChargeGoals] = useState<Goal[]>([]);
     const [activeMapIdFromDb, setActiveMapIdFromDb] = useState<number | null>(null);
     const [isSettingMap, setIsSettingMap] = useState(false);
+    // Jeda setelah aktivasi berhasil: robot sedang restart (±30 dtk), jangan restart lagi
+    const [mapCooldown, setMapCooldown] = useState(false);
     const [mapDropdownOpen, setMapDropdownOpen] = useState(false);
     const [mapSearch, setMapSearch] = useState('');
     const deviceId = selectedGroup.primaryDeviceId;
@@ -102,11 +104,13 @@ export default function RobotControlPanel({ selectedGroup }: Props) {
         void loadMaps();
     }, [selectedGroup]);
 
-    // Handle setting a map as active (persists to DB)
+    // Handle setting a map as active: server sends MAP_DATA + MAP_SELECTED and only
+    // persists the map after the robot confirms (RESTARTING). May take up to ~20s.
     const handleSetActiveMap = async (mapId: number) => {
         setIsSettingMap(true);
         try {
-            const result = await setActiveMapForDevice(deviceId, mapId);
+            const robotId = selectedGroup.rbDevice?.device_code ?? `RB${selectedGroup.groupId}`;
+            const result = await setActiveMapForDevice(deviceId, mapId, robotId);
             if (result.error) {
                 setToast({ type: "error", message: result.error });
             } else {
@@ -114,16 +118,9 @@ export default function RobotControlPanel({ selectedGroup }: Props) {
                 setSelectedMapId(mapId);
                 setActiveTray(null);
                 setTrayDestinations({});
-                setToast({ type: "success", message: d.map_activated });
-
-                // PM Requirement: Send MAP_SELECTED via WebSocket to the robot
-                const robotId = selectedGroup.rbDevice?.device_code ?? `RB${selectedGroup.groupId}`;
-                void sendMapSelectedCommand({ robot_id: robotId, map_id: mapId }).then((wsRes: { ws: boolean; ws_error?: string }) => {
-                    if (wsRes.ws_error) {
-                        console.warn('Map saved to DB but WS command failed:', wsRes.ws_error);
-                        // Optional: Could show a separate toast warning here if WS fails
-                    }
-                });
+                setToast({ type: "success", message: `${d.map_activated} — robot sedang memuat map, tunggu ±30 detik sebelum mengirim tugas.` });
+                setMapCooldown(true);
+                setTimeout(() => setMapCooldown(false), 40_000);
             }
         } catch {
             setToast({ type: "error", message: "Failed to set active map." });
@@ -242,6 +239,10 @@ export default function RobotControlPanel({ selectedGroup }: Props) {
             goals.map(goal => ({ tray: Number(tray), goal_id: goal.goal_id }))
         );
         if (allTasks.length === 0 || !selectedMapId) return;
+        if (Number(selectedMapId) !== Number(activeMapIdFromDb)) {
+            setToast({ type: "error", message: "Map yang dipilih belum aktif di robot. Klik Aktifkan dulu." });
+            return;
+        }
         setIsSending(true);
 
         try {
@@ -292,6 +293,10 @@ export default function RobotControlPanel({ selectedGroup }: Props) {
 
     const handleQuickAction = async (goal: Goal, actionName: string) => {
         if (!selectedMapId) return;
+        if (Number(selectedMapId) !== Number(activeMapIdFromDb)) {
+            setToast({ type: "error", message: "Map yang dipilih belum aktif di robot. Klik Aktifkan dulu." });
+            return;
+        }
         setIsSending(true);
         try {
             const goalType = actionName.toLowerCase().includes('charge') || actionName.toLowerCase().includes('charging')
@@ -415,6 +420,11 @@ export default function RobotControlPanel({ selectedGroup }: Props) {
             {/* Body */}
             {isExpanded && (
                 <div className="p-5">
+                    {/* Lokalisasi + EMERGENCY STOP — terlihat di mode navigasi maupun teleop */}
+                    {selectedGroup.rbDevice?.device_code && (
+                        <LocalizationPanel robotCode={selectedGroup.rbDevice.device_code} deviceId={deviceId} />
+                    )}
+
                     {/* Mode Switcher */}
                     <div className="flex items-center gap-1 p-1 rounded-xl bg-sidebar border border-border-base mb-5">
                         <button
@@ -660,7 +670,8 @@ export default function RobotControlPanel({ selectedGroup }: Props) {
                                                                                         void handleSetActiveMap(map.map_id);
                                                                                         setMapDropdownOpen(false);
                                                                                     }}
-                                                                                    disabled={isSettingMap}
+                                                                                    disabled={isSettingMap || mapCooldown}
+                                                                                    title={mapCooldown ? 'Robot masih memuat map sebelumnya — tunggu ±40 detik' : undefined}
                                                                                     className="flex items-center gap-1 px-2 py-1 rounded-lg bg-sidebar border border-border-base hover:border-txt-accent text-white hover:text-txt-accent transition-all disabled:opacity-50"
                                                                                 >
                                                                                     {isSettingMap ? (
