@@ -4,7 +4,7 @@ export async function POST(request: Request) {
     try {
         const formData = await request.formData();
 
-        const externalApiUrl = 'https://tifa-be.forgixrobotic.com/api/maps/upload/full';
+        const externalApiUrl = 'https://dbe.diagonalrobotic.com/api/maps/upload/full';
 
         const response = await fetch(externalApiUrl, {
             method: 'POST',

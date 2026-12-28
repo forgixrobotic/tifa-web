@@ -11,7 +11,7 @@ export default function SettingsPage() {
     const [testing, setTesting] = useState(false);
     const [toast, setToast] = useState<{ type: "success" | "error"; message: string } | null>(null);
 
-    const [wsUrl, setWsUrl] = useState("wss://tifa-ws.forgixrobotic.com");
+    const [wsUrl, setWsUrl] = useState("wss://dws.diagonalrobotic.com");
     const [uiId, setUiId] = useState("TFWB1");
     const [sessionUiId, setSessionUiId] = useState("");
     const [robotId, setRobotId] = useState("TFRB1");

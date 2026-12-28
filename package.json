@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "npx concurrently -n \"next,tunnel\" -c \"cyan,magenta\" \"next dev\" \"cloudflared access tcp --hostname postgres.forgixrobotic.com --url localhost:5002\"",
+    "dev": "npx concurrently -n \"next,tunnel\" -c \"cyan,magenta\" \"next dev\" \"cloudflared access tcp --hostname postgres.diagonalrobotic.com --url localhost:5002\"",
     "build": "next build",
     "start": "next start",
     "lint": "eslint"

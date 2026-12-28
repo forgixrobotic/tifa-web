@@ -228,7 +228,7 @@ tifa-dashboard/
 Database diakses lewat **Cloudflare Tunnel** (`cloudflared`) yang mem-proxy TCP ke PostgreSQL remote:
 
 ```
-localhost:5002  ←→  cloudflared  ←→  postgres.forgixrobotic.com
+localhost:5002  ←→  cloudflared  ←→  postgres.diagonalrobotic.com
 ```
 
 Tunnel dijalankan otomatis saat `npm run dev`.
@@ -283,7 +283,7 @@ h_state        (device_id, robot_mode, robot_activity, is_emergency, ...)
 
 ### Connection
 
-**Broker URL**: `wss://tifa-ws.forgixrobotic.com` (configurable via Settings page)
+**Broker URL**: `wss://dws.diagonalrobotic.com` (configurable via Settings page)
 
 WebSocket dikelola **server-side** di `lib/wsClient.ts`. Browser tidak connect langsung ke WS — semua command dikirim lewat Next.js API routes.
 
@@ -313,7 +313,7 @@ WS connection dikelola via **session locking** agar hanya satu user yang mengont
 
 ### Session Flow
 
-1. `wsClient.ts` connect ke `wss://tifa-ws.forgixrobotic.com`
+1. `wsClient.ts` connect ke `wss://dws.diagonalrobotic.com`
 2. Kirim **SI (Session Identify)**: `{ code: "SI", data: { type: "UI", ui_id: "TFWB1" } }`
 3. Terima **ACK_SOFT** → session aktif, siap kirim command
 4. Jika `DUPLICATE_UI_ID` → retry dengan progressive delay (3s → 5s → 10s)
@@ -592,7 +592,7 @@ DB_USER=tifa
 DB_PASS=your_password_here
 
 # WebSocket Robot Broker
-WS_ROBOT_URL=wss://tifa-ws.forgixrobotic.com
+WS_ROBOT_URL=wss://dws.diagonalrobotic.com
 ```
 
 ### Runtime Settings
@@ -601,7 +601,7 @@ Settings runtime disimpan di `data/settings.json` dan bisa dikonfigurasi lewat h
 
 ```json
 {
-  "wsUrl": "wss://tifa-ws.forgixrobotic.com",
+  "wsUrl": "wss://dws.diagonalrobotic.com",
   "uiId": "TFWB1",
   "robotId": "TFRB1",
   "mapId": "50",
@@ -624,13 +624,13 @@ Settings runtime disimpan di `data/settings.json` dan bisa dikonfigurasi lewat h
 ```json
 "dev": "npx concurrently -n \"next,tunnel\" -c \"cyan,magenta\"
         \"next dev\"
-        \"cloudflared access tcp --hostname postgres.forgixrobotic.com --url localhost:5002\""
+        \"cloudflared access tcp --hostname postgres.diagonalrobotic.com --url localhost:5002\""
 ```
 
 Satu command menjalankan keduanya sekaligus. Kalau tunnel tidak mau start, bisa jalankan manual di terminal terpisah:
 
 ```bash
-cloudflared access tcp --hostname postgres.forgixrobotic.com --url localhost:5002
+cloudflared access tcp --hostname postgres.diagonalrobotic.com --url localhost:5002
 ```
 
 ---
@@ -649,7 +649,7 @@ npm start
 
 - ✅ Set environment variables di server (bukan `.env.local`)
 - ✅ Jalankan `cloudflared` sebagai service (bukan hanya dev mode)
-- ✅ Pastikan WS broker `wss://tifa-ws.forgixrobotic.com` reachable
+- ✅ Pastikan WS broker `wss://dws.diagonalrobotic.com` reachable
 - ✅ Test login dengan akun admin/operator
 - ✅ Verifikasi WebSocket session — cek log `[WS Robot] ✅ Session established`
 - ✅ Test kirim command OP dari Robot Control Panel
@@ -672,7 +672,7 @@ tasklist | findstr cloudflared
 
 # Restart tunnel
 taskkill /F /IM cloudflared.exe
-cloudflared access tcp --hostname postgres.forgixrobotic.com --url localhost:5002
+cloudflared access tcp --hostname postgres.diagonalrobotic.com --url localhost:5002
 ```
 
 ### Robot Tidak Menerima Command

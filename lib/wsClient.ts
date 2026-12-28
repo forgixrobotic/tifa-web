@@ -187,7 +187,7 @@ let serverJwtToken: string | null = null;
  */
 async function fetchJwtToken(): Promise<string | null> {
     const settings = getSettings();
-    const beUrl = process.env.TIFA_BE_URL || 'https://tifa-be.forgixrobotic.com';
+    const beUrl = process.env.TIFA_BE_URL || 'https://dbe.diagonalrobotic.com';
 
     // Use robot credentials from env or defaults
     const username = process.env.ROBOT_USERNAME || 'robot';

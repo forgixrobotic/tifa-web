@@ -1,6 +1,6 @@
 // Database Client - PostgreSQL connection via pg package
 // Connects to PostgreSQL database via Cloudflare tunnel (DBeaver)
-// Pre-requisite: run `cloudflared access tcp --hostname postgres.forgixrobotic.com --url localhost:5002`
+// Pre-requisite: run `cloudflared access tcp --hostname postgres.diagonalrobotic.com --url localhost:5002`
 
 import { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
 

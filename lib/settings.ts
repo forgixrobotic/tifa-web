@@ -25,7 +25,7 @@ export function getSettings(): CommunicationSettings {
     
     // Default fallback
     return {
-        wsUrl: process.env.WS_ROBOT_URL ?? 'wss://tifa-ws.forgixrobotic.com',
+        wsUrl: process.env.WS_ROBOT_URL ?? 'wss://dws.diagonalrobotic.com',
         uiId: 'TFWB1',
         robotId: 'TFRB1',
         mapId: '50',

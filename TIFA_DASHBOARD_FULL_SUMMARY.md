@@ -16,8 +16,8 @@ Seluruh konfigurasi dependencies didefinisikan di `package.json`:
 
 - **Framework**: Next.js 16 (App Router) dengan React 19 dan TypeScript 5
 - **Styling**: TailwindCSS v4 + PostCSS, font Plus Jakarta Sans dari Google Fonts
-- **Database**: PostgreSQL via `pg` package (node-postgres) — koneksi melalui Cloudflare Tunnel ke `postgres.forgixrobotic.com`
-- **WebSocket**: `ws` package untuk komunikasi server-side dengan robot broker di `wss://tifa-ws.forgixrobotic.com`
+- **Database**: PostgreSQL via `pg` package (node-postgres) — koneksi melalui Cloudflare Tunnel ke `postgres.diagonalrobotic.com`
+- **WebSocket**: `ws` package untuk komunikasi server-side dengan robot broker di `wss://dws.diagonalrobotic.com`
 - **Dev Tools**: `concurrently` untuk menjalankan Next.js dev server + cloudflared tunnel secara bersamaan
 
 Environment variables dikonfigurasi di `.env.local` — berisi credentials database (`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASS`) dan URL WebSocket (`WS_ROBOT_URL`).
@@ -202,7 +202,7 @@ Dilengkapi dengan **auto-retry logic** pada error transient (ECONNRESET, ECONNRE
 ### WebSocket Manager (`wsClient.ts`)
 
 Pusat komunikasi WebSocket (~611 baris). Mengelola:
-- Koneksi ke `wss://tifa-ws.forgixrobotic.com` dengan auto-reconnect setiap 5 detik
+- Koneksi ke `wss://dws.diagonalrobotic.com` dengan auto-reconnect setiap 5 detik
 - **Session Identity (SI)** handshake — mengirim payload SI dengan `ui_id: "TFWB1"` saat koneksi baru agar diakui server robot
 - Base64 encode/decode payload via `encodePayload()` dan `decodePayload()`
 - Fungsi kirim command: `sendRobotCommand()`, `sendTeleopCommand()`, `sendTeleopDoneCommand()`, `sendTalkCommand()`
@@ -702,7 +702,7 @@ Dua role tersedia: **Admin** (full system control) dan **Operator** (monitoring 
 Database PostgreSQL berada di server remote dan diakses melalui **Cloudflare Tunnel**. Dev command sudah dikonfigurasi di `package.json` untuk menjalankan Next.js + tunnel secara bersamaan:
 
 ```json
-"dev": "npx concurrently -n \"next,tunnel\" -c \"cyan,magenta\" \"next dev\" \"cloudflared access tcp --hostname postgres.forgixrobotic.com --url localhost:5002\""
+"dev": "npx concurrently -n \"next,tunnel\" -c \"cyan,magenta\" \"next dev\" \"cloudflared access tcp --hostname postgres.diagonalrobotic.com --url localhost:5002\""
 ```
 
 > [!TIP]
@@ -712,6 +712,6 @@ Database PostgreSQL berada di server remote dan diakses melalui **Cloudflare Tun
 
 - Set environment variables di server (bukan `.env.local`)
 - Jalankan `cloudflared` sebagai service
-- Pastikan WS broker `wss://tifa-ws.forgixrobotic.com` reachable
+- Pastikan WS broker `wss://dws.diagonalrobotic.com` reachable
 - Test login dan verifikasi WebSocket session (`ACK_SOFT`)
 - Cek notifikasi dan WS traffic logs di dashboard
